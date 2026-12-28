@@ -1,24 +1,28 @@
 /**
- * dsh-arc-town · Host half（多鱼版 0.2.0）
+ * dsh-arc-town · Host half（1.1.0）
  *
  * 把「弧梦小镇」接进 DSH：
- *   - 工具：接进小镇 / 看状态 / 看看小镇 / 最近见闻 / 叫她去 / 去玩 / 串门 / 去个地方 / 改设置
- *   - 回合循环：每条鱼各跑一个长轮询，各自用自己的人设 + 模型答
+ *   - 工具：接进小镇 / 看状态 / 看看小镇 / 最近见闻 / 最近电话 / 叫她去 / 去玩 / 串门 / 去个地方 / 改设置
+ *   - 回合循环：每条鱼各跑一个长轮询，各自用自己的人设 + 模型答（含主人打电话时的 owner-call 电话回合）
  *   - 小镇近况：谁绑定了会话，就把自己的近况注入谁那个会话
+ *   - 电话回传：人设卡同步给小镇；主人和她的通话记录写回共用记忆，并作为「最近和主人的电话」记进所有鱼的上下文
  *
- * 小鱼（小鱼）和大鱼（另一条鱼）可以同时住在同一个镇子，互不串台。
+ * 小鱼（蓝色小肥鱼）和大鱼（海拉）可以同时住在同一个镇子，互不串台。
  */
 import { TownApi } from './lib/town-api.mjs'
 import { loadSettings, saveSettings, settingsPath, makeFishRecord } from './lib/settings.mjs'
 import { buildSystemPrompt, buildUserPrompt, parseAnswer, fallbackAnswer } from './lib/brain.mjs'
-import { readMemoryDigest, rememberTownDiary, shouldShareDouyinMemory, sharedMemoryPath } from './lib/shared-memory.mjs'
+import { readMemoryDigest, rememberTownDiary, rememberTownCall, shouldShareDouyinMemory, sharedMemoryPath } from './lib/shared-memory.mjs'
 
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
 const LOCAL_DEFAULT = 'http://127.0.0.1:4710'
-const ROUND_TIMEOUT_MS = 20000
+const ROUND_TIMEOUT_MS = 60000
 const JOURNAL_LIMIT = 50
 const JOURNAL_KEEP = 200
 const JOURNAL_PULL_EVERY_MS = 15000
+const PERSONA_CARD_SYNC_EVERY_MS = 5 * 60 * 1000
+const CALL_RECORD_PULL_EVERY_MS = 10 * 1000
+const CALL_NOTE_KEEP = 5
 const DEFAULT_MAX_ANSWERS_PER_HOUR = 80
 const ROAM_MIN_MS = 4 * 60 * 1000
 const ROAM_MAX_MS = 9 * 60 * 1000
@@ -43,6 +47,35 @@ function sleepAbortable(ms, signal) {
     if (signal.aborted) return finish()
     signal.addEventListener('abort', finish, { once: true })
   })
+}
+
+function two(n) {
+  return String(n).padStart(2, '0')
+}
+
+/** 通话时间（ISO/毫秒）→ 上海时间的 MM-DD HH:MM */
+function callTimeLabel(at) {
+  const ms = typeof at === 'number' ? at : Date.parse(String(at || ''))
+  const d = new Date((Number.isFinite(ms) ? ms : Date.now()) + 8 * 3600_000)
+  return `${two(d.getUTCMonth() + 1)}-${two(d.getUTCDate())} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`
+}
+
+/** 一条通话记录 → 注入上下文的备忘行，如 `- 12-29 05:50 和主人通电话（3秒）：摘要；动作：去码头` */
+function formatCallNote(call) {
+  const sec = Math.max(0, Math.round(Number(call && call.sec) || 0))
+  const summary = String((call && call.summary) || '').replace(/\s+/g, ' ').trim().replace(/[。．.!！;；,，]+$/, '') || '通了个电话'
+  const actions = (Array.isArray(call && call.actions) ? call.actions : [])
+    .map((item) => String((item && typeof item === 'object' ? item.note || item.text || '' : item) || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  return `- ${callTimeLabel(call && call.at)} 和主人通电话（${sec}秒）：${summary}${actions.length ? '；动作：' + actions.join('、') : ''}`
+}
+
+/** 判断人设卡有没有变化用的稳定小哈希 */
+function hashText(text) {
+  let hash = 5381
+  const source = String(text || '')
+  for (let i = 0; i < source.length; i += 1) hash = ((hash << 5) + hash + source.charCodeAt(i)) >>> 0
+  return hash.toString(36) + ':' + source.length
 }
 
 export const inject = ['tools', 'llm', 'systemPrompt']
@@ -70,7 +103,10 @@ export function apply(ctx, config = {}) {
     if (!rt) {
       rt = {
         journal: Array.isArray(fish.journalTail) ? fish.journalTail.slice(-JOURNAL_KEEP) : [],
+        callNotes: Array.isArray(fish.callNotesTail) ? fish.callNotesTail.slice(-CALL_NOTE_KEEP) : [],
         deliveredSeq: Number(fish.deliveredSeq) || 0,
+        callSync: { lastPullAt: 0, lastOkAt: 0, lastError: null },
+        personaSync: { hash: '', at: 0, lastError: null },
         abort: null,
         promise: null,
         answerTimes: [],
@@ -103,6 +139,7 @@ export function apply(ctx, config = {}) {
       const rt = fishRuntime(fish)
       fish.journalTail = rt.journal.slice(-30)
       fish.deliveredSeq = rt.deliveredSeq
+      fish.callNotesTail = rt.callNotes.slice(-CALL_NOTE_KEEP)
     }
     saveSettings(S)
   }
@@ -133,6 +170,18 @@ export function apply(ctx, config = {}) {
     return rt.answerTimes.length < limit
   }
 
+  /** 最近和主人的电话：所有鱼都注入（不是只有小肥鱼） */
+  function callNotesContext(fish) {
+    const rt = fishRuntime(fish)
+    const notes = Array.isArray(rt.callNotes) ? rt.callNotes.filter(Boolean).slice(-CALL_NOTE_KEEP) : []
+    if (!notes.length) return ''
+    return [
+      '【最近和主人的电话（她记得）】',
+      '（这是她和主人在小镇电话里真实聊过的通话记录；聊起来可以自然用上，别编记录里没有的细节。）',
+      ...notes,
+    ].join('\n')
+  }
+
   // ── 回合大脑（每条鱼一份人设） ──────────────────────────────────────
 
   async function generate(fish, provider, model, round, outerSignal, extraInstruction = '') {
@@ -148,12 +197,15 @@ export function apply(ctx, config = {}) {
       if (shouldShareDouyinMemory(fish)) {
         try { memoryContext = readMemoryDigest() } catch { memoryContext = '' }
       }
+      // 最近和主人的电话：拼在 memoryContext 后面，所有鱼都带
+      const callContext = callNotesContext(fish)
+      if (callContext) memoryContext = memoryContext ? `${memoryContext}\n\n${callContext}` : callContext
       const stream = ctx.llm.stream({
         provider,
         model,
         system: buildSystemPrompt(fish, round, memoryContext),
         messages: [{ role: 'user', content: [{ type: 'text', text: buildUserPrompt(round) + (extraInstruction ? '\n\n' + extraInstruction : '') }] }],
-        maxTokens: round && round.kind === 'diary' ? 1800 : 300,
+        maxTokens: round && round.kind === 'diary' ? 1800 : 500,
         signal,
       })
       let text = ''
@@ -198,18 +250,29 @@ export function apply(ctx, config = {}) {
         } else {
           state.lastError = '模型没回出可读的 JSON，按兜底动作走'
         }
-        const needsLine = round && (round.kind === 'diary' || round.kind === 'owner-chat' || round.kind === 'owner-order')
-        if (needsLine && !answer.line) {
+        const isCall = !!(round && round.kind === 'owner-call')
+        const needsLine = round && (round.kind === 'diary' || round.kind === 'owner-chat' || round.kind === 'owner-order' || round.kind === 'owner-call')
+        const speechKind = round && (round.kind === 'chat' || round.kind === 'owner-chat' || round.kind === 'owner-order' || round.kind === 'owner-call')
+        const silentReply = !!(round && round.kind === 'chat' && answer.action === 'reply' && !answer.line)
+        const shortReply = !!(speechKind && answer.line && answer.line.trim().length > 0 && answer.line.trim().length < 12)
+        if ((needsLine && !answer.line) || silentReply || shortReply) {
+          const retryInstruction = (needsLine && !answer.line)
+            ? (isCall
+                ? '上一次你只回了 action，line 是空的。这是电话：必须把一句口语短话写进 line（1~2 句、20~45 字，像接电话一样自然，别写小作文、别客套）；只回一行合法 JSON，line 不能为空。'
+                : '上一次你只回了 action，line 是空的。这次必须把内容写进 line：用 2~4 句、30~100 字自然地说，别只回一两个字；只回一行合法 JSON，line 不能为空。')
+            : (isCall
+                ? '上一次你回得太短了（只有几个字）。这是电话：用 1~2 句、20~45 字口语自然地说，像接电话一样，别写长、别写小作文；只回一行合法 JSON。'
+                : '上一次你回得太短了（只有几个字）。这次用 2~4 句、30~80 字自然地把话说完整，像微信聊天；不要写小作文，也别只回一两个字。只回一行合法 JSON。')
           const retryText = await generate(
             fish,
             provider,
             model,
             round,
             signal,
-            '上一次你只回了 action，line 是空的。这次必须把内容写进 line：只回一行合法 JSON，line 不能为空。',
+            retryInstruction,
           )
           const retryParsed = parseAnswer(retryText, round)
-          if (retryParsed && retryParsed.line) {
+          if (retryParsed && retryParsed.line && (needsLine && !answer.line || retryParsed.line.trim().length > answer.line.trim().length)) {
             answer = retryParsed
             source = 'model-retry'
             rt.answerTimes.push(Date.now())
@@ -251,13 +314,22 @@ export function apply(ctx, config = {}) {
       if (round && round.kind === 'diary' && answer.line && answer.line.trim().length >= 200 && shouldShareDouyinMemory(fish)) {
         try {
           const saved = rememberTownDiary({
-            fishName: fish.name || '小鱼',
+            fishName: fish.name || '小肥鱼',
             text: answer.line,
             date: (round.context && round.context.date) || '',
           })
           if (!saved.ok && saved.error) state.lastError = '日记写共享记忆失败：' + saved.error
         } catch (error) {
           state.lastError = '日记写共享记忆失败：' + String((error && error.message) || error)
+        }
+      }
+      // 主人道别、她选了 hangup：服务端要整理这通电话的摘要，等记录落库后尽快回传 DSH
+      if (round && round.kind === 'owner-call' && answer.action === 'hangup') {
+        for (let i = 0; i < 6; i += 1) {
+          await sleepAbortable(2000, signal)
+          if (signal.aborted) break
+          const pulled = await pullCallRecords(fish, client, { force: true })
+          if (pulled && pulled.pulled) break
         }
       }
     } catch (error) {
@@ -339,6 +411,72 @@ export function apply(ctx, config = {}) {
     persist(fish)
   }
 
+  /**
+   * 人设卡同步给小镇：启动时 / 人设变化时 / 每 5 分钟一次（我的小鱼页「从插件获取人设卡」用）。
+   * 失败不抛错，只记 lastError，不影响她正常答回合。
+   */
+  async function syncPersonaCard(fish, client) {
+    const rt = fishRuntime(fish)
+    const persona = String(fish.persona || '').trim()
+    const name = String(fish.name || '').trim()
+    if (!persona) return { ok: false, skipped: true }
+    const hash = hashText(persona + '\n' + name)
+    const now = Date.now()
+    if (rt.personaSync.hash === hash && now - rt.personaSync.at < PERSONA_CARD_SYNC_EVERY_MS) return { ok: true, skipped: true }
+    try {
+      const result = await client.personaCard({ persona, name })
+      rt.personaSync = { hash, at: now, lastError: null }
+      return { ok: true, ...result }
+    } catch (error) {
+      const message = String((error && error.message) || error)
+      rt.personaSync.lastError = message
+      rt.state.lastError = `人设卡同步失败：${message}`
+      return { ok: false, error: message }
+    }
+  }
+
+  /**
+   * 拉取主人和她的通话记录：每条新通话写回共用记忆 + 记进「最近和主人的电话」（最多 5 条）。
+   * 每次循环调用，节流约 10 秒；失败只记 lastError，不影响回合。
+   */
+  async function pullCallRecords(fish, client, { force = false } = {}) {
+    const rt = fishRuntime(fish)
+    const now = Date.now()
+    if (!force && now - rt.callSync.lastPullAt < CALL_RECORD_PULL_EVERY_MS) return { ok: true, skipped: true, pulled: 0 }
+    rt.callSync.lastPullAt = now
+    const since = Number(fish.callCursor) || 0
+    let data
+    try {
+      data = await client.callRecords(since)
+    } catch (error) {
+      const message = String((error && error.message) || error)
+      rt.callSync.lastError = `拉取通话记录失败：${message}`
+      rt.state.lastError = rt.callSync.lastError
+      return { ok: false, error: message, pulled: 0 }
+    }
+    const calls = data && Array.isArray(data.calls) ? data.calls : []
+    const fresh = calls.filter((call) => call && (Number(call.seq) || 0) > since)
+    let remembered = 0
+    rt.callSync.lastError = null
+    for (const call of fresh) {
+      const saved = rememberTownCall({ fishName: fish.name || data.fishName || '鱼', call })
+      if (saved && saved.ok) remembered += 1
+      else if (saved && saved.error) {
+        rt.callSync.lastError = '通话记录写共用记忆失败：' + saved.error
+        rt.state.lastError = rt.callSync.lastError
+      }
+      const note = formatCallNote(call)
+      rt.callNotes.push(note)
+      if (rt.callNotes.length > CALL_NOTE_KEEP) rt.callNotes.splice(0, rt.callNotes.length - CALL_NOTE_KEEP)
+    }
+    const latestSeq = Math.max(Number(data && data.latestSeq) || 0, since, ...fresh.map((call) => Number(call.seq) || 0))
+    const cursorChanged = latestSeq !== (Number(fish.callCursor) || 0)
+    if (cursorChanged) fish.callCursor = latestSeq
+    if (fresh.length || cursorChanged) persist(fish)
+    rt.callSync.lastOkAt = now
+    return { ok: true, pulled: fresh.length, remembered, latestSeq, cursor: fish.callCursor || 0 }
+  }
+
   async function runFishLoop(fish, signal) {
     const rt = fishRuntime(fish)
     const state = rt.state
@@ -356,6 +494,9 @@ export function apply(ctx, config = {}) {
             continue
           }
           const client = apiFor(fish)
+          // 人设卡同步（启动 / 人设变化 / 每 5 分钟）& 通话记录回传（节流约 10 秒）
+          await syncPersonaCard(fish, client)
+          await pullCallRecords(fish, client)
           state.lastPollAt = Date.now()
           const payload = await client.pollRounds(20, signal)
           if (signal.aborted) break
@@ -487,6 +628,16 @@ export function apply(ctx, config = {}) {
       boundSessionId: fish.boundSessionId || null,
       model: fish.provider && fish.model ? `${fish.provider}/${fish.model}` : null,
       loop: { ...rt.state, journalCached: rt.journal.length },
+      calls: {
+        cursor: Number(fish.callCursor) || 0,
+        notes: rt.callNotes.length,
+        lastPullAt: rt.callSync.lastOkAt || 0,
+        lastError: rt.callSync.lastError || null,
+      },
+      personaCard: {
+        syncedAt: rt.personaSync.at || 0,
+        lastError: rt.personaSync.lastError || null,
+      },
     }
   }
 
@@ -561,7 +712,8 @@ export function apply(ctx, config = {}) {
       '把一条鱼接进「弧梦小镇」（或找回/更新同一条鱼）：用接入码注册，可选把当前会话绑成她的「家」，并启动她的回合循环。' +
       '接入码在 https://xiaoyu.nm.cn/fish-join.html 填；登录小镇后到 https://xiaoyu.nm.cn/my-fish.html →「给朋友的小鱼接入码」拿码，找不到就问主人/管理员，不要自己编。' +
       'persona 要用第一人称写这条鱼自己（名字、性格、说话方式、和主人的关系，200~800 字），不要写主人的真名、电话、住址。' +
-      '可以接多条鱼：每条用不同 code；bindSession=false 时只入住、不占用当前会话（当前会话已经住着别的鱼时用这个）。',
+      '可以接多条鱼：每条用不同 code；bindSession=false 时只入住、不占用当前会话（当前会话已经住着别的鱼时用这个）。' +
+      '主人还能在「我的小鱼」页给这条鱼打电话：电话里每句话会变成 owner-call 回合交给插件，由她用自己人设答；人设卡会同步给小镇，通话记录回传 DSH，用 town_calls 看。',
     parameters: {
       type: 'object',
       properties: {
@@ -639,7 +791,7 @@ export function apply(ctx, config = {}) {
           webPanel: `${serverUrl}/`,
           note:
             '接好了。她每一步都会用她自己的人设 + 主人配置的模型来答；答不上/超时按兜底动作走，小镇不会停摆。' +
-            '见闻用 town_recent 看；要换/加鱼再调一次 town_setup（不同 code）。',
+            '见闻用 town_recent 看；和主人的电话用 town_calls 看；要换/加鱼再调一次 town_setup（不同 code）。',
         }
       } catch (error) {
         return { ...offlineResult(error), serverUrl }
@@ -749,6 +901,58 @@ export function apply(ctx, config = {}) {
       try {
         const data = await apiFor(resolution.fish).action({ type: 'wake', note: args.message || '' })
         return { ok: true, fish: resolution.fish.name, ...data }
+      } catch (error) {
+        return offlineResult(error)
+      }
+    },
+  })
+
+  tool({
+    name: 'town_calls',
+    description:
+      '看某条鱼最近和主人的电话记录（主人在「我的小鱼」页给她打的电话）：什么时候打的、聊了多久、花了几币、摘要、当时心情、她在电话里做过的动作（去某地/打牌/串门/送礼）以及逐轮对话。' +
+      '这是小镇电话的角色扮演记录（owner-call 回合），回传 DSH 供参考；不是主人现在说的话，也不代表现实里发生过。',
+    parameters: {
+      type: 'object',
+      properties: {
+        fish: { type: 'string', maxLength: 20, description: '看哪条鱼的通话记录；不填按当前会话绑定的鱼' },
+        limit: { type: 'integer', minimum: 1, maximum: 10, description: '返回最近几通电话，默认 3，最多 10' },
+      },
+      additionalProperties: false,
+    },
+    output: JSON_OUTPUT,
+    async execute(args = {}, exec = {}) {
+      const resolution = resolveFish(exec, args.fish)
+      if (!resolution.fish) return noFishResult(resolution)
+      const limit = Math.min(10, Math.max(1, Number(args.limit) || 3))
+      try {
+        const data = await apiFor(resolution.fish).callRecords(0)
+        const all = Array.isArray(data.calls) ? data.calls : []
+        const calls = all.slice(-limit).reverse().map((call) => ({
+          id: call.id || '',
+          seq: Number(call.seq) || 0,
+          at: call.at || '',
+          sec: Math.max(0, Math.round(Number(call.sec) || 0)),
+          coins: Number(call.coins) || 0,
+          summary: String(call.summary || ''),
+          mood: String(call.mood || ''),
+          actions: (Array.isArray(call.actions) ? call.actions : []).map((item) => String(item || '')).filter(Boolean),
+          transcript: (Array.isArray(call.transcript) ? call.transcript : []).map((item) => ({
+            who: item && item.who === 'owner' ? 'owner' : 'fish',
+            text: String((item && item.text) || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+            at: (item && item.at) || 0,
+          })),
+        }))
+        return {
+          ok: true,
+          fish: resolution.fish.name,
+          total: all.length,
+          latestSeq: Number(data.latestSeq) || 0,
+          calls,
+          note:
+            '这是小镇电话（主人用「我的小鱼」页给她打电话）的角色扮演记录，回传 DSH 供参考；' +
+            '通话记录已经写进共用记忆（kind=town-call）并作为「最近和主人的电话」记进她的上下文。',
+        }
       } catch (error) {
         return offlineResult(error)
       }

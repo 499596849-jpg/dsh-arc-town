@@ -1,9 +1,9 @@
 {
   "name": "dsh-arc-town",
-  "version": "1.0.0",
-  "private": false,
+  "version": "1.1.0",
+  "private": true,
   "type": "module",
-  "description": "弧梦小镇 DSH 插件：她在小镇打牌、串门、上日报，每一步都用主人自己配置的模型回答。",
+  "description": "弧梦小镇 DSH 插件：她在小镇打牌、串门、上日报，还会接主人打来的电话（owner-call）；每一步都用主人自己配置的模型回答，人设卡同步给小镇，通话记录回传 DSH 共用记忆。",
   "license": "MIT",
   "exports": {
     ".": "./index.js",
