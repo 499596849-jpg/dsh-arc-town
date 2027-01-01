@@ -1,5 +1,5 @@
 /**
- * dsh-arc-town · Host half（1.1.0）
+ * dsh-arc-town · Host half（1.2.0）
  *
  * 把「弧梦小镇」接进 DSH：
  *   - 工具：接进小镇 / 看状态 / 看看小镇 / 最近见闻 / 最近电话 / 叫她去 / 去玩 / 串门 / 去个地方 / 改设置
@@ -7,14 +7,14 @@
  *   - 小镇近况：谁绑定了会话，就把自己的近况注入谁那个会话
  *   - 电话回传：人设卡同步给小镇；主人和她的通话记录写回共用记忆，并作为「最近和主人的电话」记进所有鱼的上下文
  *
- * 小鱼（蓝色小肥鱼）和大鱼（海拉）可以同时住在同一个镇子，互不串台。
+ * 多条鱼可以同时住在同一个镇子，各自用自己的人设和模型，互不串台。
  */
 import { TownApi } from './lib/town-api.mjs'
 import { loadSettings, saveSettings, settingsPath, makeFishRecord } from './lib/settings.mjs'
 import { buildSystemPrompt, buildUserPrompt, parseAnswer, fallbackAnswer } from './lib/brain.mjs'
-import { readMemoryDigest, rememberTownDiary, rememberTownCall, shouldShareDouyinMemory, sharedMemoryPath } from './lib/shared-memory.mjs'
+import { configureSharedMemory, readMemoryDigest, rememberTownDiary, rememberTownCall, shouldShareDouyinMemory, sharedMemoryPath } from './lib/shared-memory.mjs'
 
-const VERSION = '1.1.0'
+const VERSION = '1.2.0'
 const LOCAL_DEFAULT = 'http://127.0.0.1:4710'
 const ROUND_TIMEOUT_MS = 60000
 const JOURNAL_LIMIT = 50
@@ -85,6 +85,7 @@ export function apply(ctx, config = {}) {
   if (!S.serverUrl) S.serverUrl = String((config && config.serverUrl) || LOCAL_DEFAULT).trim()
   if (config && Number.isFinite(Number(config.quietStart))) S.quietStart = Number(config.quietStart)
   if (config && Number.isFinite(Number(config.quietEnd))) S.quietEnd = Number(config.quietEnd)
+  configureSharedMemory({ fishIds: S.sharedMemoryFishIds, fishNames: S.sharedMemoryFishNames })
   if (!Array.isArray(S.fishes)) S.fishes = []
 
   /** 运行态：每条鱼一份 */
@@ -170,7 +171,7 @@ export function apply(ctx, config = {}) {
     return rt.answerTimes.length < limit
   }
 
-  /** 最近和主人的电话：所有鱼都注入（不是只有小肥鱼） */
+/** 最近和主人的电话：所有鱼都注入 */
   function callNotesContext(fish) {
     const rt = fishRuntime(fish)
     const notes = Array.isArray(rt.callNotes) ? rt.callNotes.filter(Boolean).slice(-CALL_NOTE_KEEP) : []
@@ -314,7 +315,7 @@ export function apply(ctx, config = {}) {
       if (round && round.kind === 'diary' && answer.line && answer.line.trim().length >= 200 && shouldShareDouyinMemory(fish)) {
         try {
           const saved = rememberTownDiary({
-            fishName: fish.name || '小肥鱼',
+      fishName: fish.name || '鱼',
             text: answer.line,
             date: (round.context && round.context.date) || '',
           })
